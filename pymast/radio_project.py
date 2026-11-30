@@ -2148,6 +2148,9 @@ class radio_project():
         
                 # Filter rows so that only the specified receiver is kept
                 pit_data = pit_data[pit_data['rec_id'] == rec]
+                # keep registered fish only (drops reader test beacons / unregistered tags)
+                pit_fish = self.tags[self.tags.tag_type.isin(['study', 'PIT'])].index
+                pit_data = pit_data[pit_data['freq_code'].isin(pit_fish)]
                 logger.debug(f"    Filtered PIT data: {len(pit_data)} detections")
         
                 # Add any missing columns to align with the acoustic (non-PIT) columns
@@ -2164,7 +2167,7 @@ class radio_project():
         
                 # Check if 'presence' exists before trying to read it
                 with pd.HDFStore(self.db, mode='r') as store:
-                    presence_exists = 'presence' in store.keys()
+                    presence_exists = '/presence' in store.keys()
         
                 if presence_exists:
                     try:
@@ -2174,11 +2177,11 @@ class radio_project():
                         else:
                             presence_data = pd.read_hdf(self.db, key='presence')
                             presence_data = presence_data[presence_data['rec_id'] == rec]
-                        presence_data = presence_data[presence_data['freq_code'].isin(self.tags[self.tags.tag_type=='study'].index)]
+                        presence_data = presence_data[presence_data['freq_code'].isin(pit_fish)]
                         presence_data = presence_data[['freq_code', 'epoch', 'rec_id', 'bout_no']]
                         
                         if not presence_data.empty:
-                            pit_data = pit_data.merge(presence_data, on=['freq_code', 'epoch', 'rec_id'], how='left')
+                            pit_data = pit_data.drop(columns=['bout_no']).merge(presence_data, on=['freq_code', 'epoch', 'rec_id'], how='left')
                             pit_data['bout_no'] = pit_data['bout_no'].fillna(0).astype(int)
                     except KeyError:
                         logger.warning(f"    No presence data found for {rec}, skipping presence merge")
@@ -2187,7 +2190,7 @@ class radio_project():
         
                 # Check if 'overlapping' exists before trying to read it
                 with pd.HDFStore(self.db, mode='r') as store:
-                    overlap_exists = 'overlapping' in store.keys()
+                    overlap_exists = '/overlapping' in store.keys()
         
                 if overlap_exists:
                     try:
@@ -2197,7 +2200,7 @@ class radio_project():
                         else:
                             overlap_data = pd.read_hdf(self.db, key='overlapping')
                             overlap_data = overlap_data[overlap_data['rec_id'] == rec]
-                        overlap_data = overlap_data[overlap_data['freq_code'].isin(self.tags[self.tags.tag_type=='study'].index)]
+                        overlap_data = overlap_data[overlap_data['freq_code'].isin(pit_fish)]
                         # Aggregate: take max for both overlapping and ambiguous_overlap
                         agg_dict = {'overlapping': 'max'}
                         if 'ambiguous_overlap' in overlap_data.columns:
@@ -2205,7 +2208,8 @@ class radio_project():
                         overlap_data = overlap_data.groupby(['freq_code', 'epoch', 'rec_id']).agg(agg_dict).reset_index()
 
                         if not overlap_data.empty:
-                            pit_data = pit_data.merge(overlap_data, on=['freq_code', 'epoch', 'rec_id'], how='left')
+                            drop_cols = [c for c in agg_dict if c in pit_data.columns]
+                            pit_data = pit_data.drop(columns=drop_cols).merge(overlap_data, on=['freq_code', 'epoch', 'rec_id'], how='left')
                             pit_data['overlapping'] = pit_data['overlapping'].fillna(0).astype(int)
                             if 'ambiguous_overlap' in overlap_data.columns:
                                 pit_data['ambiguous_overlap'] = pit_data['ambiguous_overlap'].fillna(0).astype('float32')

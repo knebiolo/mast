@@ -1918,8 +1918,48 @@ def PIT(file_name,
     else:
         print(f"Detected fixed-width format, using skiprows: {skiprows}")
 
+    # Tab-delimited reader exports (Scan Date / Scan Time / HEX Tag ID ...)
+    with open(file_name, 'r', encoding='utf-8', errors='replace') as fh:
+        first_line = fh.readline()
+    is_tsv_format = '\t' in first_line and 'hex tag id' in first_line.lower()
+
     # Parse the file based on detected format
-    if is_csv_format:
+    if is_tsv_format:
+        print("Detected tab-delimited format")
+        telem_dat = None
+        for encoding in ['utf-8', 'latin-1', 'cp1252']:
+            try:
+                telem_dat = pd.read_csv(file_name, sep='\t', dtype=str, encoding=encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        if telem_dat is None:
+            raise ValueError(f"Could not read tab-delimited PIT file '{file_name}' with any supported encoding")
+        telem_dat.columns = [str(c).strip() for c in telem_dat.columns]
+        for required in ('Scan Date', 'Scan Time', 'HEX Tag ID'):
+            if required not in telem_dat.columns:
+                raise ValueError(f"Tab-delimited PIT file '{file_name}' is missing column '{required}'")
+
+        telem_dat['time_stamp'] = pd.to_datetime(
+            telem_dat['Scan Date'].str.strip() + ' ' + telem_dat['Scan Time'].str.strip(),
+            format='%m/%d/%Y %H:%M:%S.%f',
+            errors='coerce')
+        telem_dat['freq_code'] = telem_dat['HEX Tag ID'].astype(str).str.strip()
+
+        if ant_to_rec_dict is None:
+            telem_dat['rec_id'] = rec_id
+        else:
+            if 'Reader ID' not in telem_dat.columns:
+                raise ValueError("Multi-antenna mapping requires a 'Reader ID' column")
+            ant_map = {str(k).strip(): v for k, v in ant_to_rec_dict.items()}
+            telem_dat['rec_id'] = telem_dat['Reader ID'].astype(str).str.strip().map(ant_map)
+            if telem_dat['rec_id'].notna().sum() == 0 and len(telem_dat) > 0:
+                raise ValueError(
+                    f"ant_to_rec_dict {ant_to_rec_dict} did not match any 'Reader ID' values "
+                    f"(sample: {telem_dat['Reader ID'].unique()[:10].tolist()})")
+            telem_dat = telem_dat.dropna(subset=['rec_id'])
+
+    elif is_csv_format:
         # CSV Format Parsing
         try:
             # Read CSV - if skiprows is 0, pandas will automatically use first row as headers
@@ -2264,18 +2304,27 @@ def PIT_Multiple(
         "LocationDetail", "Type", "Recapture", "Sex", "GeneticSampleID", "Comments"
     ]
 
-    # Read the CSV into a DataFrame, skipping rows if needed
-    telem_dat = pd.read_csv(file_name, names=col_names, header=0, skiprows=skiprows, dtype=str)
-
     mode_str = "multi-antenna"
     if ant_to_rec_dict is None:
         raise ValueError("ant_to_rec_dict is required for PIT_Multiple")
 
-    # Convert "TimeStamp" to datetime with explicit format
-    telem_dat["time_stamp"] = pd.to_datetime(telem_dat["TimeStamp"], format="%m/%d/%Y %H:%M", errors="coerce")
+    # Compact Biomark ladder export: site, HextTAG, detected, antenna (CSV or XLSX)
+    if str(file_name).lower().endswith(('.xlsx', '.xls')):
+        raw = pd.read_excel(file_name, dtype=str)
+    else:
+        raw = pd.read_csv(file_name, dtype=str)
+    if {"HextTAG", "detected", "antenna"}.issubset(raw.columns):
+        telem_dat = pd.DataFrame({
+            "Tag1Hex": raw["HextTAG"],
+            "Antennae": raw["antenna"],
+            "time_stamp": pd.to_datetime(raw["detected"], errors="coerce"),
+        })
+    else:
+        # Read the CSV into a DataFrame, skipping rows if needed
+        telem_dat = pd.read_csv(file_name, names=col_names, header=0, skiprows=skiprows, dtype=str)
+        # Convert "TimeStamp" to datetime with explicit format
+        telem_dat["time_stamp"] = pd.to_datetime(telem_dat["TimeStamp"], format="%m/%d/%Y %H:%M", errors="coerce")
 
-    # Ensure "Tag1Dec" and "Tag1Hex" are treated as strings (avoid scientific notation issues)
-    telem_dat["Tag1Dec"] = telem_dat["Tag1Dec"].astype(str)
     telem_dat["Tag1Hex"] = telem_dat["Tag1Hex"].astype(str)
 
     telem_dat["freq_code"] = telem_dat["Tag1Hex"].astype(str).str.strip()
