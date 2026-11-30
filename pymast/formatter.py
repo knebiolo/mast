@@ -469,11 +469,13 @@ class time_to_event():
         - start_state : State at time_0 (integer)
         - end_state : State at time_1 (integer)
         - presence : Presence number for this fish
-        - time_stamp : Datetime of transition
-        - time_delta : Duration in state (seconds)
-        - first_obs : Binary flag for first observation
-        - time_0 : Entry time (epoch seconds)
-        - time_1 : Exit time (epoch seconds)
+        - time_stamp : Datetime of the detection at time_1
+        - time_delta : time_1 - time_0 (seconds)
+        - first_obs : 1 on the first row of each fish, otherwise 0
+        - time_0 : First time in start_state, or the release time for state 0
+          (epoch seconds)
+        - time_1 : First time in end_state (epoch seconds).  The next row's
+          time_0.  On the closing S -> S row it is the last detection in S.
         - transition : Tuple (start_state, end_state)
         
     fish : np.ndarray
@@ -688,11 +690,19 @@ class time_to_event():
         if 'pulse_rate' not in self.recap_data.columns:
             self.recap_data['pulse_rate'] = np.nan
             
+        # tag columns that are not needed here are dropped if present; a project whose tag table lacks them is fine
         self.recap_data.drop(columns = ['pulse_rate',
                                         'tag_type',
                                         'length'],
                              axis = 'columns',
+                             errors = 'ignore',
                              inplace = True)
+        # release and capture locations are optional; asking to filter on one that the tag table does not have is an error
+        for loc_name, loc_value in (('rel_loc', rel_loc), ('cap_loc', cap_loc)):
+            if loc_name not in self.recap_data.columns:
+                if loc_value is not None:
+                    raise ValueError(f"[TTE] {loc_name}={loc_value!r} was requested but the tag table has no '{loc_name}' column")
+                self.recap_data[loc_name] = np.nan
         # store requested species filter on the instance; apply later in data_prep
         self.species = species
         if "species" not in self.recap_data.columns:
@@ -712,9 +722,9 @@ class time_to_event():
 
         self.recap_data = self.recap_data.astype({'freq_code':'object', 
                                                   'rec_id':'object', 
-                                                  'epoch':'float32', 
+                                                  'epoch':'float64',   # float32 cannot hold epoch seconds: it resolves only 128 s at 1.5e9
                                                   'time_stamp':'datetime64[ns]', 
-                                                  'lag':'float32', 
+                                                  'lag':'float64', 
                                                   'cap_loc':'object', 
                                                   'rel_loc':'object', 
                                                   'state':'int32'})
@@ -790,7 +800,7 @@ class time_to_event():
             merge it to self.data'''
 
             # get data   
-            release_dat = project.tags.copy()
+            release_dat = tags_for_merge.copy()
             
             # do some data management
             rel_raw = release_dat['rel_date']
@@ -979,88 +989,77 @@ class time_to_event():
 
         self.master_state_table = filtered
 
+    def _build_state_table(self):
+        """Build one row per movement from the time ordered detections.
+
+        For each fish, ``time_0`` is the first time it was in ``start_state``
+        and ``time_1`` the first time it was in ``end_state``, so every row
+        starts where the previous row ended.  Only two kinds of detection
+        matter: the one where the fish enters a state, and its last one, which
+        closes the record as an ``S -> S`` row.
+
+        With ``initial_state_release`` the release is state 0 at the release
+        time.  Fish never move back into state 0, and a final state that was
+        only seen once gets a zero length ``S -> S`` row so that it is counted
+        on the diagonal of the transition matrix.
+        """
+        columns = ['freq_code', 'species', 'start_state', 'end_state', 'presence', 'time_stamp',
+                   'time_delta', 'first_obs', 'time_0', 'time_1', 'transition']
+
+        data = self.recap_data.drop(columns='first_recapture', errors='ignore').merge(
+            self.start_times[['first_recapture']].reset_index(), on='freq_code', how='left')
+        data['detected'] = data['rec_id'] != 'rel'
+
+        if self.initial_state_release:
+            into_release = data['detected'] & (data['state'] == 0)
+            if into_release.any():
+                print(f"[TTE] Ignoring {int(into_release.sum())} detections that map to the release state (0)")
+                data = data[~into_release]
+
+        early = data['epoch'] < data['first_recapture']
+        if early.any():
+            print(f"[TTE] Ignoring {int(early.sum())} detections before the start of the fish's record "
+                  f"({'release' if self.initial_state_release else 'first detection in state 1'})")
+            data = data[~early]
+
+        # at equal epochs the release comes first and time_stamp orders detections within the second
+        data = data.sort_values(['freq_code', 'epoch', 'detected', 'time_stamp', 'rec_id'])
+
+        data['start_state'] = data.groupby('freq_code')['state'].shift(1).fillna(0).astype('int32')
+        arrived = data['state'] != data['start_state']
+        last = ~data.duplicated('freq_code', keep='last')
+        rows = data[arrived | last].copy()
+
+        rows['end_state'] = rows['state'].astype('int32')
+        rows['time_1'] = rows['epoch']
+        rows['time_0'] = rows.groupby('freq_code')['epoch'].shift(1).fillna(rows['first_recapture'])
+
+        if self.initial_state_release:
+            # a fish with nothing after its release has only the 0 -> 0 release row
+            rows = rows[(rows['start_state'] != 0) | (rows['end_state'] != 0)]
+            final = rows[~rows.duplicated('freq_code', keep='last') & (rows['start_state'] != rows['end_state'])]
+            closing = final.assign(start_state=final['end_state'], time_0=final['time_1'])
+            rows = pd.concat([rows, closing]).sort_values(['freq_code', 'time_1', 'time_0'], kind='stable')
+        else:
+            # movement is modelled from state 1, so there is no row for arriving there
+            rows = rows[rows['start_state'] > 0]
+
+        rows = rows.reset_index(drop=True)
+        rows = rows.astype({'time_0': 'int64', 'time_1': 'int64'})
+        rows['time_delta'] = rows['time_1'] - rows['time_0']
+        rows['presence'] = rows.groupby('freq_code').cumcount().astype('int32')
+        rows['first_obs'] = (rows['presence'] == 0).astype('int32')
+        rows['transition'] = pd.Series(list(zip(rows['start_state'].tolist(), rows['end_state'].tolist())),
+                                       index=rows.index, dtype='object')
+        return rows[columns]
+
     def data_prep(self, project, unknown_state=None, bucket_length_min=15, adjacency_filter=None):
         self.project = project
         if unknown_state is not None:
             last_epoch = self.recap_data[self.recap_data.state == 1].epoch.max()
     
-        columns = ['freq_code','species', 'start_state', 'end_state', 'presence', 'time_stamp',
-                   'time_delta', 'first_obs', 'time_0', 'time_1', 'transition']  # Include 'transition' here
-    
-        self.master_state_table = pd.DataFrame()
         self.bucket_length = bucket_length_min
-    
-        # Sorting recap_data by freq_code and epoch for efficient processing
-        self.recap_data.sort_values(by=['freq_code', 'epoch'], ascending=True, inplace=True)
-    
-        # if self.initial_state_release == True:
-        #     # Merge start_times into recap_data based on freq_code
-        #     self.recap_data = self.recap_data.merge(
-        #         self.start_times[['first_recapture']].reset_index(),
-        #         on='freq_code',
-        #         how='left'
-        #     )
-            
-        self.recap_data = self.recap_data.merge(
-            self.start_times[['first_recapture']].reset_index(),
-            on='freq_code',
-            how='left')
-        
-        # Create a boolean array to mark the start of a new fish
-        fish_start_mask = self.recap_data['freq_code'] != self.recap_data['freq_code'].shift(1)
-    
-        # Initialize state tracking columns
-        self.recap_data['prev_state'] = self.recap_data.groupby('freq_code')['state'].shift(1).fillna(0).astype(int)
-        if self.initial_state_release == False:
-            self.recap_data = self.recap_data[self.recap_data.prev_state > 0]
-        # Set time_0 to the previous epoch or first_recapture if it's the first observation
-        self.recap_data['time_0'] = self.recap_data.groupby('freq_code')['epoch'].shift(1)
-        self.recap_data['time_0'] = self.recap_data['time_0'].fillna(
-            self.recap_data['first_recapture']
-        )
-    
-        self.recap_data['time_delta'] = self.recap_data['epoch'] - self.recap_data['time_0']
-    
-        # Identify the rows where state changes or the fish changes (new fish)
-        state_change_mask = self.recap_data['state'] != self.recap_data['prev_state']
-        last_recapture_mask = self.recap_data.groupby('freq_code')['epoch'].transform('max') == self.recap_data['epoch']
-        mask = state_change_mask | last_recapture_mask
-    
-        # Filter rows to keep only those where state changes or it's the last record for the fish
-        state_table = self.recap_data[mask].copy()
-    
-        # Fill in the remaining columns
-        state_table['start_state'] = state_table['prev_state'].astype('int32')
-        state_table['end_state'] = state_table['state'].astype('int32')
-        # drop duplicates 
-        state_table = state_table.drop_duplicates(subset=['time_0', 'end_state', 'start_state'])
-
-        state_table['presence'] = state_table.groupby('freq_code').cumcount()
-        state_table['first_obs'] = fish_start_mask.astype(int)
-        state_table['time_1'] = state_table['epoch']
-    
-        # Create the 'transition' column by zipping 'start_state' and 'end_state'
-        state_table['transition'] = list(zip(state_table['start_state'].astype('int32'), state_table['end_state'].astype('int32')))
-    
-        # Add flow period for time-dependent variables
-        state_table['flow_period'] = state_table['time_stamp'].dt.round('30min')
-    
-        
-        # Write state table to master state table
-        self.master_state_table = pd.concat([self.master_state_table, state_table[columns]], axis=0, ignore_index=True)
-
-        # handle initial release logic in helper functions to improve readability
-        if self.initial_state_release:
-            try:
-                self._convert_release_rows()
-                self._ensure_diagonals()
-                self._insert_missing_releases(project)
-                self._normalize_master()
-            except (KeyError, ValueError, TypeError, IndexError) as e:
-                raise RuntimeError(
-                    "[TTE] Failed to apply initial release normalization. "
-                    "Check release rows and state transitions for validity."
-                ) from e
+        self.master_state_table = self._build_state_table()
 
         if adjacency_filter is not None:
             self._apply_adjacency_filter(adjacency_filter)
@@ -1085,15 +1084,15 @@ class time_to_event():
                                                                   'end_state':'int32',
                                                                   'presence':'int32',
                                                                   'time_stamp':'datetime64[ns]',
-                                                                  'time_delta':'int32',
+                                                                  'time_delta':'int64',
                                                                   'first_obs':'int32',
-                                                                  'time_0':'int32',
-                                                                  'time_1':'int32',
+                                                                  'time_0':'int64',
+                                                                  'time_1':'int64',
                                                                   'transition':'object'})
                                                                   
         self.master_state_table['dur'] = (
-            self.master_state_table['time_1'].astype('int32') - 
-            self.master_state_table['time_0'].astype('int32')
+            self.master_state_table['time_1'].astype('int64') - 
+            self.master_state_table['time_0'].astype('int64')
         )
         
         self.unique_fish_count = len(self.master_state_table['freq_code'].unique())
@@ -1163,206 +1162,6 @@ class time_to_event():
         self.master_state_table.to_csv(os.path.join(self.project.output_dir,'tte.csv'))
         self.move_summ.to_csv(os.path.join(self.project.output_dir,'movement_summary.csv'))
         return summary_stats
-
-    # Helper methods for initial_state_release handling (refactored)
-    def _convert_release_rows(self):
-        """Convert transitions ending at release (0) into stay-in-place rows
-        and remove trivial 0->0 rows. Operates per-fish to avoid cross-fish
-        contamination and prints summaries when changes occur."""
-        if 'end_state' not in self.master_state_table.columns:
-            return
-        per_fish = []
-        total_converted = 0
-        total_removed = 0
-        for fish in self.master_state_table['freq_code'].unique():
-            df = self.master_state_table[self.master_state_table['freq_code'] == fish].copy()
-            mask_end0 = df['end_state'] == 0
-            n_end0 = int(mask_end0.sum())
-            if n_end0 > 0:
-                total_converted += n_end0
-                for idx in df.index[mask_end0].tolist():
-                    ss = int(df.at[idx, 'start_state']) if not pd.isna(df.at[idx, 'start_state']) else int(df.loc[idx, 'start_state'])
-                    df.at[idx, 'end_state'] = ss
-                    df.at[idx, 'time_delta'] = 0
-                    df.at[idx, 'time_1'] = df.at[idx, 'time_0']
-                    df.at[idx, 'transition'] = (ss, ss)
-
-            zero_zero_mask = (df['start_state'] == 0) & (df['end_state'] == 0)
-            n_zero_zero = int(zero_zero_mask.sum())
-            if n_zero_zero > 0:
-                total_removed += n_zero_zero
-                df = df.loc[~zero_zero_mask].copy()
-
-            per_fish.append(df)
-
-        if total_converted > 0:
-            print(f"[TTE] Converting {total_converted} transitions ending at release state (0) into stay-in-place rows")
-        if total_removed > 0:
-            print(f"[TTE] Removing {total_removed} trivial release->release (0->0) rows")
-
-        if per_fish:
-            self.master_state_table = pd.concat(per_fish, axis=0, ignore_index=True)
-
-    def _ensure_diagonals(self):
-        """Ensure each fish's last-seen state has a diagonal (S->S) row
-        whose entry time is the start of the contiguous final block of S."""
-        diag_rows = []
-        for fish in self.master_state_table['freq_code'].unique():
-            rows = self.master_state_table[self.master_state_table['freq_code'] == fish].copy()
-            if rows.empty:
-                continue
-            try:
-                rows['time_1'] = rows['time_1'].astype('int64')
-                rows['time_0'] = rows['time_0'].astype('int64')
-            except (ValueError, TypeError) as exc:
-                raise ValueError(
-                    f"[TTE] Invalid time_0/time_1 values for fish {fish}."
-                ) from exc
-            last_idx = rows['time_1'].idxmax()
-            last_row = rows.loc[last_idx]
-            last_state = int(last_row['end_state'])
-            last_time = int(last_row['time_1'])
-            diag_exists = ((rows['start_state'] == last_state) & (rows['end_state'] == last_state) & (rows['time_1'] == last_time)).any()
-            if not diag_exists and last_state > 0:
-                fr = rows.sort_values(['time_0','time_1']).reset_index(drop=True)
-                positions = fr.index[fr['end_state'] == last_state].tolist()
-                entry_time = last_time
-                if positions:
-                    candidate_idxs = [i for i in positions if int(fr.at[i, 'time_1']) == last_time]
-                    last_pos = candidate_idxs[-1] if candidate_idxs else positions[-1]
-                    start_pos = last_pos
-                    while start_pos > 0 and int(fr.at[start_pos - 1, 'end_state']) == last_state:
-                        start_pos -= 1
-                    try:
-                        entry_time = int(fr.at[start_pos, 'time_0'])
-                    except (KeyError, ValueError, TypeError) as exc:
-                        raise ValueError(
-                            f"[TTE] Invalid entry time for fish {fish} at state {last_state}."
-                        ) from exc
-
-                diag = {
-                    'freq_code': fish,
-                    'species': last_row.get('species', np.nan),
-                    'start_state': last_state,
-                    'end_state': last_state,
-                    'presence': int(last_row.get('presence', 0)),
-                    'time_stamp': last_row.get('time_stamp', pd.to_datetime(last_time, unit='s')),
-                    'time_delta': int(last_time - entry_time),
-                    'first_obs': 0,
-                    'time_0': int(entry_time),
-                    'time_1': int(last_time),
-                    'transition': (last_state, last_state)
-                }
-                diag_rows.append(diag)
-
-        if diag_rows:
-            diag_df = pd.DataFrame(diag_rows)
-            for c in diag_df.columns:
-                if c in self.master_state_table.columns:
-                    try:
-                        diag_df[c] = diag_df[c].astype(self.master_state_table[c].dtype)
-                    except (ValueError, TypeError) as exc:
-                        raise ValueError(
-                            f"[TTE] Failed to cast diagonal column '{c}' for fish rows."
-                        ) from exc
-            self.master_state_table = pd.concat([self.master_state_table, diag_df], axis=0, ignore_index=True)
-
-    def _insert_missing_releases(self, project=None):
-        """Insert a release (start_state==0) row for fish missing one using
-        release times from project's tag table (must have `freq_code`)."""
-        tag_table = None
-        if hasattr(self, 'project') and hasattr(self.project, 'tags'):
-            tag_table = self.project.tags
-        elif project is not None and hasattr(project, 'tags'):
-            tag_table = project.tags
-        if tag_table is None:
-            raise ValueError("[TTE] Tag table missing; cannot insert missing releases.")
-
-        if 'freq_code' in tag_table.columns:
-            tag_df = tag_table.copy()
-        else:
-            tag_df = tag_table.reset_index()
-        if 'freq_code' not in tag_df.columns:
-            raise ValueError("[TTE] Tag table missing required 'freq_code' column.")
-
-        missing = []
-        for fish in self.master_state_table['freq_code'].unique():
-            fish_df = self.master_state_table[self.master_state_table['freq_code'] == fish]
-            if (fish_df['start_state'] == 0).any():
-                continue
-            earliest = fish_df.sort_values(['time_0', 'time_1']).iloc[0]
-            try:
-                candidate_end = int(earliest.get('start_state', earliest.get('end_state', 0)))
-            except (ValueError, TypeError) as exc:
-                raise ValueError(f"[TTE] Invalid start_state for fish {fish}.") from exc
-            if candidate_end == 0:
-                candidate_end = int(earliest.get('end_state', 0))
-
-            rows = tag_df[tag_df['freq_code'].astype(str) == str(fish)]
-            if rows.empty:
-                raise ValueError(f"[TTE] Missing release data for fish {fish}.")
-
-            if 'rel_date' in rows.columns:
-                try:
-                    rel_epoch = int(
-                        (pd.to_datetime(rows['rel_date'].iloc[0]) - pd.Timestamp('1970-01-01'))
-                        / pd.Timedelta('1s')
-                    )
-                except (ValueError, TypeError) as exc:
-                    raise ValueError(f"[TTE] Invalid rel_date for fish {fish}.") from exc
-            elif 'epoch' in rows.columns:
-                try:
-                    rel_epoch = int(rows['epoch'].iloc[0])
-                except (ValueError, TypeError) as exc:
-                    raise ValueError(f"[TTE] Invalid epoch for fish {fish}.") from exc
-            else:
-                raise ValueError(f"[TTE] Tag table missing rel_date/epoch for fish {fish}.")
-
-            species_val = rows['species'].iloc[0] if 'species' in rows.columns else np.nan
-            release_row = {
-                'freq_code': fish,
-                'species': species_val,
-                'start_state': 0,
-                'end_state': candidate_end,
-                'presence': 0,
-                'time_stamp': pd.to_datetime(rel_epoch, unit='s'),
-                'time_delta': int(earliest['time_0'] - rel_epoch) if 'time_0' in earliest else 0,
-                'first_obs': 0,
-                'time_0': int(rel_epoch),
-                'time_1': int(earliest['time_0']) if 'time_0' in earliest else int(rel_epoch),
-                'transition': (0, candidate_end)
-            }
-            missing.append(release_row)
-
-        if missing:
-            mr = pd.DataFrame(missing)
-            for c in mr.columns:
-                if c in self.master_state_table.columns:
-                    try:
-                        mr[c] = mr[c].astype(self.master_state_table[c].dtype)
-                    except (ValueError, TypeError) as exc:
-                        raise ValueError(
-                            f"[TTE] Failed to cast release column '{c}' for missing releases."
-                        ) from exc
-            self.master_state_table = pd.concat([self.master_state_table, mr], axis=0, ignore_index=True)
-
-    def _normalize_master(self):
-        """Normalize master_state_table: coerce time dtypes, drop duplicates,
-        sort deterministically, and recompute presence/first_obs per fish."""
-        try:
-            self.master_state_table['time_0'] = self.master_state_table['time_0'].astype('int64')
-            self.master_state_table['time_1'] = self.master_state_table['time_1'].astype('int64')
-        except (ValueError, TypeError) as exc:
-            raise ValueError("[TTE] time_0/time_1 must be numeric epoch seconds.") from exc
-
-        dup_subset = ['freq_code', 'start_state', 'end_state', 'time_0', 'time_1']
-        self.master_state_table = self.master_state_table.drop_duplicates(subset=dup_subset, keep='first').copy()
-        self.master_state_table.sort_values(by=['freq_code', 'time_0', 'time_1'], inplace=True)
-
-        self.master_state_table['presence'] = (
-            self.master_state_table.groupby('freq_code').cumcount().astype('int32')
-        )
-        self.master_state_table['first_obs'] = 0
 
 # Example usage
 # master_state_table = pd.DataFrame({...})
