@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`time_to_event` failed on a tag table without `length`, `rel_loc` or `cap_loc`.** Those columns are now optional. Asking to filter on
   `rel_loc` or `cap_loc` when the tag table lacks the column raises a clear error instead of a `KeyError`.
 
+### Added
+- `AGENTS.md`, `opencode.jsonc` (permissions that keep data files and git history safe), `.opencode/command/` slash commands and
+  `docs/AGENT_GUIDE.md` for working on PyMAST with an AI coding assistant such as OpenCode.
+
+### Changed
+- `ARCHITECTURE.md` now lists the real import method (`telem_data_import`), no longer mentions a bout-size filter that `time_to_event` does
+  not apply, and describes `time_0` and `time_1` as first times in a state.
+
 ### Planned
 - R package wrapper
 
