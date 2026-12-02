@@ -85,7 +85,7 @@ PyMAST is a complete pipeline for converting raw radio telemetry detections into
 
 **Key Methods**:
 - `__init__(project_dir, db_name)` - Initialize project
-- `import_data(receiver_list)` - Import raw CSV data
+- `telem_data_import(rec_id, rec_type, file_dir, db_dir, ...)` - Import raw detection files for one receiver
 - `make_recaptures_table()` - Aggregate classified bouts into recaptures
 
 **HDF5 Tables**:
@@ -205,7 +205,6 @@ For each temporal overlap:
 **What it does**:
 - Reads `/recaptures` table
 - Filters out overlapping and ambiguous detections
-- Filters out small bouts (< 3 detections)
 - Maps receivers to states (locations in the model)
 - Creates state transition records
 - Applies adjacency filter (removes impossible movements)
@@ -214,13 +213,15 @@ For each temporal overlap:
 - List of illegal (from_state, to_state) tuples
 - Example: `[(9,1), (9,2)]` = can't go from tailrace to forebay
 - Iteratively removes impossible transitions
-- Preserves timing by carrying forward start times
+- Preserves timing by carrying forward start times (known limitation: this can lose the entry time of a state when it removes a repeat row)
 
 **Output**: `master_state_table` with columns:
 - `freq_code`: Fish ID
 - `start_state`, `end_state`: Movement transition
-- `time_0`, `time_1`: Entry/exit times (epoch seconds)
-- `time_delta`: Duration in state
+- `time_0`: First time in `start_state` (the release time for state 0), epoch seconds
+- `time_1`: First time in `end_state`, epoch seconds; the next row's `time_0` equals this row's `time_1`
+- `time_delta`: `time_1 - time_0`, the time spent in `start_state`
+- `presence`, `first_obs`: Row number within the fish, and 1 on its first row
 - `transition`: Tuple (start, end) for filtering
 
 **Methods**:

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`time_to_event` measured movements from the wrong time.** Since August 2024 `time_0` was the previous *detection*, not the first time
+  the fish was in `start_state`, so durations were too short whenever a visit had more than one detection. `time_0` is the first time in
+  `start_state`, `time_1` the first time in `end_state`, and each row starts where the previous one ended. **Results produced with earlier
+  versions should be redone.**
+- **`time_to_event` dropped rows and whole fish.** Rows of different fish with the same `time_0` and states (for example fish released on
+  the same day) were removed as duplicates.
+- **`time_to_event` with `initial_state_release=True`** now ignores detections dated before the release, takes one release record per fish
+  when the tag table has several, and sets `first_obs` to 1 on each fish's first row (it was always 0).
+- **`time_to_event` timed everything in 128 second steps.** It cast epoch seconds (about 1.5 billion) to float32, which cannot resolve better than
+  128 s at that size, so every `time_delta`, `time_0` and `time_1` was a multiple of 128 s and many short intervals came out as zero length (169 of
+  1,141 in one 2019 season). Epoch and lag are now float64 and the summary uses 64-bit integers; durations are exact to the second.
+- **`time_to_event` failed on a tag table without `length`, `rel_loc` or `cap_loc`.** Those columns are now optional. Asking to filter on
+  `rel_loc` or `cap_loc` when the tag table lacks the column raises a clear error instead of a `KeyError`.
+
+### Added
+- `AGENTS.md`, `opencode.jsonc` (permissions that keep data files and git history safe), `.opencode/command/` slash commands and
+  `docs/AGENT_GUIDE.md` for working on PyMAST with an AI coding assistant such as OpenCode.
+
+### Changed
+- `ARCHITECTURE.md` now lists the real import method (`telem_data_import`), no longer mentions a bout-size filter that `time_to_event` does
+  not apply, and describes `time_0` and `time_1` as first times in a state.
+
 ### Planned
 - R package wrapper
 

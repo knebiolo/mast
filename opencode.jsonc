@@ -1,0 +1,45 @@
+{
+  // OpenCode settings for this repository. Rules for the agent are in AGENTS.md.
+  // How these permissions work: the LAST matching rule wins. Anything not allowed
+  // below makes OpenCode ask you first; "deny" blocks it without asking.
+  "$schema": "https://opencode.ai/config.json",
+  "permission": {
+    // every file change shows you the edit and waits for approval, except the paths denied below
+    "edit": {
+      "*": "ask",
+      "*.h5": "deny",
+      "*.hdf5": "deny",
+      "tblMaster*.csv": "deny",
+      "docs/client/*": "deny",
+      ".git/*": "deny"
+    },
+    "bash": {
+      "*": "ask",
+      // read-only and test commands run without asking
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "git show*": "allow",
+      "python -m pytest*": "allow",
+      "python3 -m pytest*": "allow",
+      "pytest*": "allow",
+      "python -m flake8*": "allow",
+      // never allowed from the agent: publishing, discarding work, rewriting history, deleting
+      "git push*": "deny",
+      "git reset*": "deny",
+      "git clean*": "deny",
+      "git rebase*": "deny",
+      "git restore*": "deny",
+      "git checkout -- *": "deny",
+      "git branch -D*": "deny",
+      "git branch -d*": "deny",
+      "rm *": "deny",
+      "rmdir *": "deny",
+      "del *": "deny",
+      "Remove-Item*": "deny",
+      "pip install*": "ask",
+      "pip uninstall*": "deny"
+    },
+    "webfetch": "ask"
+  }
+}
